@@ -125,8 +125,6 @@ class MainActivity : Activity() {
 """
     }
 
-    }
-
     private enum class Phase { BOOT, READY }
 
     private lateinit var prefs: SharedPreferences
