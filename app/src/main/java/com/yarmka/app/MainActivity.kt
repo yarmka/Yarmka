@@ -41,6 +41,7 @@ import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -192,6 +193,7 @@ class MainActivity : Activity() {
     private var updateUrl = ""
     private var lastUpdateCheck = 0L
     private val deadUntil = HashMap<String, Long>()
+    private var authDialog: AlertDialog? = null
     private var reusing = false
     private var exiting = false
     private var fileCb: ValueCallback<Array<Uri>>? = null
@@ -260,6 +262,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         h.removeCallbacksAndMessages(null)
+        try { authDialog?.dismiss() } catch (e: Exception) {}
+        authDialog = null
         if (exiting) {
             notebook.destroy()
             linux.destroy()
@@ -715,7 +719,10 @@ class MainActivity : Activity() {
         )
         gridRow(item("↻  اتجاه الشاشة: $orient") { cycleOrientation() }, item(if (awake) "💡  الشاشة تبقى مضاءة" else "🌙  الشاشة تنطفئ") { toggleAwake() })
         val ar = prefs.getBoolean("auto_restart", false)
-        gridRow(item("♻  إعادة التشغيل التلقائي\n" + if (ar) "مفعّل" else "متوقف (الصفحة لا تُغلق)") { toggleAutoRestart() }, null)
+        gridRow(
+            item("♻  إعادة التشغيل التلقائي\n" + if (ar) "مفعّل" else "متوقف (الصفحة لا تُغلق)") { toggleAutoRestart() },
+            item("🔐  إدخال اليوزر والباسورد") { showLoginDialog(null) }
+        )
         gridRow(item("🔗  نسخ رابط لينكس") { copyText(readyUrl, "الرابط") }, item("🔑  نسخ كلمة المرور") { copyText(pass, "كلمة المرور") })
         gridRow(item("✏  رابط النوت بوك") { editLink() }, item("🔋  إعدادات البطارية") { askBattery(true) })
         gridRow(
@@ -1115,6 +1122,15 @@ class MainActivity : Activity() {
                 applyViewport(linux, "linux_desktop", "linux_w")
             }
 
+            override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                if (request?.isForMainFrame == true && errorResponse?.statusCode == 401) {
+                    // The normal auth callback comes first; if it never did, ask for the login ourselves.
+                    h.postDelayed({
+                        if (authDialog?.isShowing != true && phase == Phase.READY) showLoginDialog(null)
+                    }, 1500)
+                }
+            }
+
             @android.annotation.TargetApi(Build.VERSION_CODES.O)
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 h.post { recreateWebView(true) }
@@ -1165,29 +1181,53 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun promptAuth(handler: HttpAuthHandler) {
+    private fun basicAuthHeaders(): Map<String, String> {
+        val tok = Base64.encodeToString("$user:$pass".toByteArray(), Base64.NO_WRAP)
+        return mapOf("Authorization" to "Basic $tok")
+    }
+
+    private fun promptAuth(handler: HttpAuthHandler) = showLoginDialog(handler)
+
+    /** Username/password dialog for the Linux desktop. [handler] is null when opened manually or after a 401. */
+    private fun showLoginDialog(handler: HttpAuthHandler?) {
+        if (isFinishing || authDialog?.isShowing == true) {
+            handler?.cancel()
+            return
+        }
         val u = EditText(this)
         u.hint = "اسم المستخدم"
         u.setText(user)
+        u.setSingleLine(true)
         val p = EditText(this)
         p.hint = "كلمة المرور"
+        p.setText(pass)
+        p.setSingleLine(true)
         p.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
         box.setPadding(dp(20), dp(8), dp(20), 0)
         box.addView(u)
         box.addView(p)
-        AlertDialog.Builder(this)
+        val d = AlertDialog.Builder(this)
             .setTitle("دخول لينكس")
             .setView(box)
             .setPositiveButton("دخول") { _, _ ->
-                user = u.text.toString()
+                user = u.text.toString().trim()
                 pass = p.text.toString()
-                handler.proceed(user, pass)
+                authTries = 0
+                if (handler != null) {
+                    handler.proceed(user, pass)
+                } else if (readyUrl.isNotEmpty()) {
+                    linux.loadUrl(readyUrl, basicAuthHeaders())
+                }
             }
-            .setNegativeButton("إلغاء") { _, _ -> handler.cancel() }
-            .setOnCancelListener { handler.cancel() }
-            .show()
+            .setNegativeButton("إلغاء") { _, _ -> handler?.cancel() }
+            .setOnCancelListener { handler?.cancel() }
+            .create()
+        d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        authDialog = d
+        d.show()
+        u.requestFocus()
     }
 
     // ------------------------------------------------------------------ logic
