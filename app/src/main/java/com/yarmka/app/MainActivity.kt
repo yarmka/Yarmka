@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -596,6 +597,10 @@ class MainActivity : Activity() {
             item("🖥  وضع سطح المكتب\nلينكس: " + if (ld) "مفعّل" else "متوقف") { toggleDesktop("linux_desktop") },
             item("📓  وضع سطح المكتب\nالنوت بوك: " + if (nd) "مفعّل" else "متوقف") { toggleDesktop("nb_desktop") }
         )
+        gridRow(
+            item("📐  حجم شاشة لينكس\n" + prefs.getInt("linux_w", 1280)) { cycleWidth("linux_w", linux, "linux_desktop") },
+            item("📐  حجم شاشة النوت بوك\n" + prefs.getInt("nb_w", 1280)) { cycleWidth("nb_w", notebook, "nb_desktop") }
+        )
         gridRow(item("↻  اتجاه الشاشة: $orient") { cycleOrientation() }, item(if (awake) "💡  الشاشة تبقى مضاءة" else "🌙  الشاشة تنطفئ") { toggleAwake() })
         gridRow(item("🔗  نسخ رابط لينكس") { copyText(readyUrl, "الرابط") }, item("🔑  نسخ كلمة المرور") { copyText(pass, "كلمة المرور") })
         gridRow(item("✏  رابط النوت بوك") { editLink() }, item("🔋  إعدادات البطارية") { askBattery(true) })
@@ -659,6 +664,30 @@ class MainActivity : Activity() {
             loaded = false
             notebook.reload()
         }
+    }
+
+    private val widths = intArrayOf(800, 960, 1280, 1600, 1920)
+
+    /** Forces a wide virtual screen (like Chrome's "Desktop site") so the whole desktop fits on the phone. */
+    private fun viewportJs(w: Int): String =
+        "(function(){try{var c='width=" + w + ", user-scalable=yes';" +
+            "var m=document.querySelector('meta[name=viewport]');" +
+            "if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m);}" +
+            "if(m.getAttribute('content')!==c){m.setAttribute('content',c);" +
+            "setTimeout(function(){window.dispatchEvent(new Event('resize'));},300);}}catch(e){}})()"
+
+    private fun applyViewport(v: WebView, desktopKey: String, widthKey: String) {
+        if (!prefs.getBoolean(desktopKey, true)) return
+        v.evaluateJavascript(viewportJs(prefs.getInt(widthKey, 1280)), null)
+    }
+
+    private fun cycleWidth(widthKey: String, v: WebView, desktopKey: String) {
+        val cur = prefs.getInt(widthKey, 1280)
+        val idx = widths.indexOf(cur)
+        val next = widths[(idx + 1) % widths.size]
+        prefs.edit().putInt(widthKey, next).apply()
+        toast("حجم الشاشة: $next")
+        applyViewport(v, desktopKey, widthKey)
     }
 
     private fun cycleOrientation() {
@@ -847,9 +876,14 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(notebook, true)
         notebook.webChromeClient = WebChromeClient()
         notebook.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                applyViewport(notebook, "nb_desktop", "nb_w")
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 loaded = true
                 loadedAt = System.currentTimeMillis()
+                applyViewport(notebook, "nb_desktop", "nb_w")
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -875,6 +909,14 @@ class MainActivity : Activity() {
             }
         }
         linux.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                applyViewport(linux, "linux_desktop", "linux_w")
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                applyViewport(linux, "linux_desktop", "linux_w")
+            }
+
             override fun onReceivedHttpAuthRequest(view: WebView?, handler: HttpAuthHandler?, host: String?, realm: String?) {
                 if (handler == null) return
                 if (user.isNotEmpty() && pass.isNotEmpty() && authTries < 2) {
@@ -935,6 +977,8 @@ class MainActivity : Activity() {
     private fun tick() {
         notebook.resumeTimers()
         val now = System.currentTimeMillis()
+        applyViewport(notebook, "nb_desktop", "nb_w")
+        if (phase == Phase.READY) applyViewport(linux, "linux_desktop", "linux_w")
         if (now - lastUpdateCheck > 6 * 3600000L) checkUpdate(false)
         if (phase == Phase.READY) {
             monitorReady(now)
