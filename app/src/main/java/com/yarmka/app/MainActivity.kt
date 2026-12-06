@@ -8,6 +8,7 @@ import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
@@ -35,6 +36,7 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -76,6 +78,22 @@ class MainActivity : Activity() {
         val C_ERR = Color.parseColor("#EF4444")
         val C_TEXT = Color.parseColor("#E5E7EB")
         val C_MUTED = Color.parseColor("#94A3B8")
+
+        // Makes the page believe it is always visible/focused, so it never pauses itself in the background.
+        val VIS_JS = """
+(function(){try{
+  if(window.__yKeep)return;window.__yKeep=1;
+  var d=document;
+  try{Object.defineProperty(d,'hidden',{get:function(){return false},configurable:true});}catch(e){}
+  try{Object.defineProperty(d,'visibilityState',{get:function(){return 'visible'},configurable:true});}catch(e){}
+  try{Object.defineProperty(d,'webkitHidden',{get:function(){return false},configurable:true});}catch(e){}
+  try{Object.defineProperty(d,'webkitVisibilityState',{get:function(){return 'visible'},configurable:true});}catch(e){}
+  d.hasFocus=function(){return true};
+  var stop=function(e){e.stopImmediatePropagation();};
+  d.addEventListener('visibilitychange',stop,true);
+  window.addEventListener('blur',stop,true);
+}catch(e){}})()
+"""
 
         // Reads the notebook page (and same-origin iframes): tunnel URLs, login details, login-page detection.
         val SCAN_JS = """
@@ -174,6 +192,8 @@ class MainActivity : Activity() {
     private var updateUrl = ""
     private var lastUpdateCheck = 0L
     private val deadUntil = HashMap<String, Long>()
+    private var reusing = false
+    private var exiting = false
     private var fileCb: ValueCallback<Array<Uri>>? = null
     private val fileReq = 77
 
@@ -203,7 +223,9 @@ class MainActivity : Activity() {
         window.statusBarColor = C_SURFACE
         window.navigationBarColor = Color.BLACK
         WebView.setWebContentsDebuggingEnabled(true)
+        reusing = Holder.notebook != null && Holder.linux != null && Holder.state != null
         buildUi()
+        if (reusing) restoreState()
         applyOrientation()
         applyAwake()
         if (Build.VERSION.SDK_INT >= 33) {
@@ -213,7 +235,7 @@ class MainActivity : Activity() {
         }
         KeepAliveService.start(this, "جاري التشغيل...")
         askBattery(false)
-        loadNotebook()
+        if (!reusing) loadNotebook()
         h.postDelayed(ticker, 3000)
         h.postDelayed({ checkUpdate(false) }, 6000)
     }
@@ -222,6 +244,8 @@ class MainActivity : Activity() {
         super.onResume()
         if (linuxShown) immersive(true)
         notebook.resumeTimers()
+        notebook.evaluateJavascript(VIS_JS, null)
+        linux.evaluateJavascript(VIS_JS, null)
     }
 
     override fun onPause() {
@@ -236,11 +260,77 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         h.removeCallbacksAndMessages(null)
-        if (isFinishing) {
+        if (exiting) {
             notebook.destroy()
             linux.destroy()
+            Holder.clear()
+        } else {
+            // Not an explicit exit (config change, system kill of the UI, swipe from recents):
+            // keep both pages running and hand them to the next Activity instead of destroying them.
+            saveState()
+            for (w in arrayOf<WebView>(notebook, linux)) {
+                (w.parent as? ViewGroup)?.removeView(w)
+                (w.context as? MutableContextWrapper)?.baseContext = applicationContext
+            }
         }
         super.onDestroy()
+    }
+
+    private fun saveState() {
+        val m = HashMap<String, Any?>()
+        m["phase"] = phase.name
+        m["loaded"] = loaded
+        m["loadedAt"] = loadedAt
+        m["runClickedAt"] = runClickedAt
+        m["clickTries"] = clickTries
+        m["menuTries"] = menuTries
+        m["candidate"] = candidate
+        m["candAlive"] = candAlive
+        m["urlSeenAt"] = urlSeenAt
+        m["readyUrl"] = readyUrl
+        m["user"] = user
+        m["pass"] = pass
+        m["authTries"] = authTries
+        m["failCount"] = failCount
+        m["lastProbeAt"] = lastProbeAt
+        m["lastRestart"] = lastRestart
+        m["linuxShown"] = linuxShown
+        m["sessionStartAt"] = sessionStartAt
+        m["pingMs"] = pingMs
+        m["restarts"] = restarts
+        m["updateUrl"] = updateUrl
+        m["deadUntil"] = HashMap(deadUntil)
+        Holder.state = m
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun restoreState() {
+        val m = Holder.state ?: return
+        phase = try { Phase.valueOf(m["phase"] as String) } catch (e: Exception) { Phase.BOOT }
+        loaded = m["loaded"] as? Boolean ?: false
+        loadedAt = m["loadedAt"] as? Long ?: 0L
+        runClickedAt = m["runClickedAt"] as? Long ?: 0L
+        clickTries = m["clickTries"] as? Int ?: 0
+        menuTries = m["menuTries"] as? Int ?: 0
+        candidate = m["candidate"] as? String ?: ""
+        candAlive = m["candAlive"] as? Boolean
+        urlSeenAt = m["urlSeenAt"] as? Long ?: 0L
+        readyUrl = m["readyUrl"] as? String ?: ""
+        user = m["user"] as? String ?: ""
+        pass = m["pass"] as? String ?: ""
+        authTries = m["authTries"] as? Int ?: 0
+        failCount = m["failCount"] as? Int ?: 0
+        lastProbeAt = m["lastProbeAt"] as? Long ?: 0L
+        lastRestart = m["lastRestart"] as? Long ?: 0L
+        sessionStartAt = m["sessionStartAt"] as? Long ?: 0L
+        pingMs = m["pingMs"] as? Long ?: -1L
+        restarts = m["restarts"] as? Int ?: 0
+        updateUrl = m["updateUrl"] as? String ?: ""
+        (m["deadUntil"] as? HashMap<String, Long>)?.let { deadUntil.putAll(it) }
+        probing = false
+        val wasShown = m["linuxShown"] as? Boolean ?: false
+        if (phase == Phase.READY && readyUrl.isNotEmpty()) showLinux(wasShown)
+        Holder.state = null
     }
 
     @Suppress("DEPRECATION")
@@ -347,8 +437,21 @@ class MainActivity : Activity() {
 
         // web views
         val content = FrameLayout(this)
-        notebook = WebView(this)
-        linux = WebView(this)
+        if (reusing) {
+            notebook = Holder.notebook!!
+            linux = Holder.linux!!
+            for (w in arrayOf<WebView>(notebook, linux)) {
+                (w.parent as? ViewGroup)?.removeView(w)
+                (w.context as? MutableContextWrapper)?.baseContext = this
+            }
+        } else {
+            val kn = KeepWebView(MutableContextWrapper(this))
+            val kl = KeepWebView(MutableContextWrapper(this))
+            notebook = kn
+            linux = kl
+            Holder.notebook = kn
+            Holder.linux = kl
+        }
         content.addView(notebook, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         content.addView(linux, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         linux.visibility = View.INVISIBLE
@@ -611,6 +714,8 @@ class MainActivity : Activity() {
             item("📐  حجم شاشة النوت بوك\n" + prefs.getInt("nb_w", 1280)) { cycleWidth("nb_w", notebook, "nb_desktop") }
         )
         gridRow(item("↻  اتجاه الشاشة: $orient") { cycleOrientation() }, item(if (awake) "💡  الشاشة تبقى مضاءة" else "🌙  الشاشة تنطفئ") { toggleAwake() })
+        val ar = prefs.getBoolean("auto_restart", false)
+        gridRow(item("♻  إعادة التشغيل التلقائي\n" + if (ar) "مفعّل" else "متوقف (الصفحة لا تُغلق)") { toggleAutoRestart() }, null)
         gridRow(item("🔗  نسخ رابط لينكس") { copyText(readyUrl, "الرابط") }, item("🔑  نسخ كلمة المرور") { copyText(pass, "كلمة المرور") })
         gridRow(item("✏  رابط النوت بوك") { editLink() }, item("🔋  إعدادات البطارية") { askBattery(true) })
         gridRow(
@@ -713,6 +818,12 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun toggleAutoRestart() {
+        val v = !prefs.getBoolean("auto_restart", false)
+        prefs.edit().putBoolean("auto_restart", v).apply()
+        toast(if (v) "تم تفعيل إعادة التشغيل التلقائي" else "تم إيقاف إعادة التشغيل التلقائي")
+    }
+
     private fun toggleAwake() {
         prefs.edit().putBoolean("awake", !prefs.getBoolean("awake", true)).apply()
         applyAwake()
@@ -791,6 +902,8 @@ class MainActivity : Activity() {
     }
 
     private fun exitApp() {
+        exiting = true
+        Holder.clear()
         stopService(Intent(this, KeepAliveService::class.java))
         finishAndRemoveTask()
         android.os.Process.killProcess(android.os.Process.myPid())
@@ -949,17 +1062,26 @@ class MainActivity : Activity() {
         applyNotebookMode(false)
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(notebook, true)
+        keepRendererAlive(notebook)
         notebook.webChromeClient = makeChromeClient()
         setupDownloads(notebook)
         notebook.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                view?.evaluateJavascript(VIS_JS, null)
                 applyViewport(notebook, "nb_desktop", "nb_w")
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 loaded = true
                 loadedAt = System.currentTimeMillis()
+                view?.evaluateJavascript(VIS_JS, null)
                 applyViewport(notebook, "nb_desktop", "nb_w")
+            }
+
+            @android.annotation.TargetApi(Build.VERSION_CODES.O)
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                h.post { recreateWebView(false) }
+                return true
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -979,15 +1101,24 @@ class MainActivity : Activity() {
         s.setSupportZoom(false)
         applyLinuxMode(false)
         linux.setBackgroundColor(Color.BLACK)
+        keepRendererAlive(linux)
         linux.webChromeClient = makeChromeClient()
         setupDownloads(linux)
         linux.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                view?.evaluateJavascript(VIS_JS, null)
                 applyViewport(linux, "linux_desktop", "linux_w")
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                view?.evaluateJavascript(VIS_JS, null)
                 applyViewport(linux, "linux_desktop", "linux_w")
+            }
+
+            @android.annotation.TargetApi(Build.VERSION_CODES.O)
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                h.post { recreateWebView(true) }
+                return true
             }
 
             override fun onReceivedHttpAuthRequest(view: WebView?, handler: HttpAuthHandler?, host: String?, realm: String?) {
@@ -999,6 +1130,38 @@ class MainActivity : Activity() {
                     promptAuth(handler)
                 }
             }
+        }
+    }
+
+    /** Tells Android to keep the page's renderer process at high priority even when the app is in the background. */
+    private fun keepRendererAlive(w: WebView) {
+        if (Build.VERSION.SDK_INT >= 26) w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+    }
+
+    /** Only used if the browser engine itself crashed: without this the whole app would be killed. */
+    private fun recreateWebView(isLinux: Boolean) {
+        val old: WebView = if (isLinux) linux else notebook
+        val parent = old.parent as? ViewGroup
+        val idx = parent?.indexOfChild(old) ?: -1
+        parent?.removeView(old)
+        try { old.destroy() } catch (e: Exception) {}
+        val nw = KeepWebView(MutableContextWrapper(this))
+        val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        if (idx >= 0) parent?.addView(nw, idx, lp) else parent?.addView(nw, lp)
+        if (isLinux) {
+            linux = nw
+            Holder.linux = nw
+            nw.visibility = if (linuxShown) View.VISIBLE else View.INVISIBLE
+            setupLinux()
+            if (readyUrl.isNotEmpty()) {
+                authTries = 0
+                linux.loadUrl(readyUrl)
+            }
+        } else {
+            notebook = nw
+            Holder.notebook = nw
+            setupNotebook()
+            loadNotebook()
         }
     }
 
@@ -1049,6 +1212,8 @@ class MainActivity : Activity() {
 
     private fun tick() {
         notebook.resumeTimers()
+        notebook.evaluateJavascript(VIS_JS, null)
+        if (phase == Phase.READY) linux.evaluateJavascript(VIS_JS, null)
         val now = System.currentTimeMillis()
         applyViewport(notebook, "nb_desktop", "nb_w")
         if (phase == Phase.READY) applyViewport(linux, "linux_desktop", "linux_w")
@@ -1056,7 +1221,11 @@ class MainActivity : Activity() {
         if (phase == Phase.READY) {
             monitorReady(now)
             val ping = if (pingMs >= 0) " • ${pingMs}ms" else ""
-            setStatus("لينكس يعمل • " + fmtTime(now - sessionStartAt) + ping, 1)
+            if (failCount >= 3 && !prefs.getBoolean("auto_restart", false)) {
+                setStatus("الاتصال ضعيف — الصفحة باقية ولن تُغلق", 3)
+            } else {
+                setStatus("لينكس يعمل • " + fmtTime(now - sessionStartAt) + ping, 1)
+            }
         }
         if (!loaded) {
             if (phase != Phase.READY) setStatus("جاري تحميل Kaggle...")
@@ -1225,7 +1394,7 @@ class MainActivity : Activity() {
                         pingMs = ms
                     } else {
                         failCount++
-                        if (failCount >= 3) restart("انقطع الاتصال")
+                        if (failCount >= 3 && prefs.getBoolean("auto_restart", false)) restart("انقطع الاتصال")
                     }
                 }
             }
