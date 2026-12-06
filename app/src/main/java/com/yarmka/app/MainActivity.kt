@@ -1122,7 +1122,16 @@ class MainActivity : Activity() {
                 applyViewport(linux, "linux_desktop", "linux_w")
             }
 
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
+                if (request?.isForMainFrame == true && Build.VERSION.SDK_INT >= 23) {
+                    setStatus("تعذر فتح لينكس: " + (error?.description ?: ""), 2)
+                }
+            }
+
             override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                if (request?.isForMainFrame == true && errorResponse != null && errorResponse.statusCode >= 400) {
+                    toast("لينكس رجّع خطأ " + errorResponse.statusCode)
+                }
                 if (request?.isForMainFrame == true && errorResponse?.statusCode == 401) {
                     // The normal auth callback comes first; if it never did, ask for the login ourselves.
                     h.postDelayed({
@@ -1139,7 +1148,7 @@ class MainActivity : Activity() {
 
             override fun onReceivedHttpAuthRequest(view: WebView?, handler: HttpAuthHandler?, host: String?, realm: String?) {
                 if (handler == null) return
-                if (user.isNotEmpty() && pass.isNotEmpty() && authTries < 2) {
+                if (user.isNotEmpty() && pass.isNotEmpty() && authTries < 5) {
                     authTries++
                     handler.proceed(user, pass)
                 } else {
@@ -1412,11 +1421,13 @@ class MainActivity : Activity() {
         authTries = 0
         lastProbeAt = System.currentTimeMillis()
         sessionStartAt = lastProbeAt
-        linux.loadUrl(u)
+        if (user.isNotEmpty() && pass.isNotEmpty()) linux.loadUrl(u, basicAuthHeaders()) else linux.loadUrl(u)
         setStatus("لينكس يعمل", 1)
         KeepAliveService.start(this, "سطح مكتب لينكس يعمل")
         KeepAliveService.alert(this, "لينكس جاهز ✅")
         showLinux(true)
+        // Don't wait for the page to ask: if we have no login details yet, ask right away.
+        if (user.isEmpty() || pass.isEmpty()) h.postDelayed({ if (phase == Phase.READY) showLoginDialog(null) }, 1200)
     }
 
     private fun monitorReady(now: Long) {
