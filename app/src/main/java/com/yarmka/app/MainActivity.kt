@@ -237,7 +237,10 @@ class MainActivity : Activity() {
         }
         KeepAliveService.start(this, "جاري التشغيل...")
         askBattery(false)
-        if (!reusing) loadNotebook()
+        if (!reusing) {
+            loadNotebook()
+            resumeLastLinux()
+        }
         h.postDelayed(ticker, 3000)
         h.postDelayed({ checkUpdate(false) }, 6000)
     }
@@ -1414,17 +1417,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startLinux(u: String) {
+    private fun startLinux(u: String, resumedAt: Long = 0L) {
         phase = Phase.READY
         readyUrl = u
         failCount = 0
         authTries = 0
         lastProbeAt = System.currentTimeMillis()
-        sessionStartAt = lastProbeAt
+        sessionStartAt = if (resumedAt > 0L) resumedAt else lastProbeAt
+        prefs.edit().putString("last_url", u).putString("last_user", user).putString("last_pass", pass)
+            .putLong("last_start", sessionStartAt).apply()
         if (user.isNotEmpty() && pass.isNotEmpty()) linux.loadUrl(u, basicAuthHeaders()) else linux.loadUrl(u)
         setStatus("لينكس يعمل", 1)
         KeepAliveService.start(this, "سطح مكتب لينكس يعمل")
-        KeepAliveService.alert(this, "لينكس جاهز ✅")
+        if (resumedAt == 0L) KeepAliveService.alert(this, "لينكس جاهز ✅")
         showLinux(true)
         // Don't wait for the page to ask: if we have no login details yet, ask right away.
         if (user.isEmpty() || pass.isEmpty()) h.postDelayed({ if (phase == Phase.READY) showLoginDialog(null) }, 1200)
@@ -1452,12 +1457,37 @@ class MainActivity : Activity() {
         }
     }
 
+    /** On a fresh start: if the last Linux page is still alive, open it straight away (same page as before). */
+    private fun resumeLastLinux() {
+        val u = prefs.getString("last_url", "") ?: ""
+        if (u.isEmpty()) return
+        val usr = prefs.getString("last_user", "") ?: ""
+        val pw = prefs.getString("last_pass", "") ?: ""
+        val started = prefs.getLong("last_start", System.currentTimeMillis())
+        setStatus("استرجاع آخر صفحة لينكس...")
+        io.execute {
+            val ms = probe(u)
+            h.post {
+                if (phase != Phase.BOOT || isFinishing) return@post
+                if (ms >= 0) {
+                    user = usr
+                    pass = pw
+                    pingMs = ms
+                    startLinux(u, started)
+                } else {
+                    prefs.edit().remove("last_url").apply()
+                }
+            }
+        }
+    }
+
     private fun restart(reason: String) {
         val now = System.currentTimeMillis()
         if (now - lastRestart < 180000L) return
         lastRestart = now
         restarts++
         if (readyUrl.isNotEmpty()) deadUntil[readyUrl] = now + 30000L
+        prefs.edit().remove("last_url").apply()
         phase = Phase.BOOT
         readyUrl = ""
         candidate = ""
