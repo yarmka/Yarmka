@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,12 +17,14 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
+import android.util.Base64
 import android.view.Gravity
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -32,6 +35,8 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.PermissionRequest
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -169,6 +174,8 @@ class MainActivity : Activity() {
     private var updateUrl = ""
     private var lastUpdateCheck = 0L
     private val deadUntil = HashMap<String, Long>()
+    private var fileCb: ValueCallback<Array<Uri>>? = null
+    private val fileReq = 77
 
     // modifier keys for the extra keys bar: Ctrl, Alt, Shift, Win
     private val modCodes = intArrayOf(
@@ -201,6 +208,8 @@ class MainActivity : Activity() {
         applyAwake()
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        } else if (Build.VERSION.SDK_INT < 29) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 2)
         }
         KeepAliveService.start(this, "جاري التشغيل...")
         askBattery(false)
@@ -860,6 +869,72 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------------------------ file upload / download
+
+    private fun makeChromeClient(): WebChromeClient = object : WebChromeClient() {
+        override fun onShowFileChooser(
+            webView: WebView?,
+            filePathCallback: ValueCallback<Array<Uri>>?,
+            fileChooserParams: FileChooserParams?
+        ): Boolean {
+            fileCb?.onReceiveValue(null)
+            fileCb = filePathCallback
+            return try {
+                val i = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                startActivityForResult(i, fileReq)
+                true
+            } catch (e: Exception) {
+                fileCb?.onReceiveValue(null)
+                fileCb = null
+                toast("تعذر فتح منتقي الملفات")
+                false
+            }
+        }
+
+        override fun onPermissionRequest(request: PermissionRequest?) {
+            request?.deny()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == fileReq) {
+            fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+            fileCb = null
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun setupDownloads(w: WebView) {
+        w.setDownloadListener { url, ua, cd, mime, _ ->
+            if (!url.startsWith("http")) {
+                toast("هذا النوع من التنزيل غير مدعوم")
+            } else {
+                try {
+                    val r = DownloadManager.Request(Uri.parse(url))
+                    r.setMimeType(mime)
+                    r.addRequestHeader("User-Agent", ua)
+                    val ck = CookieManager.getInstance().getCookie(url)
+                    if (ck != null) r.addRequestHeader("Cookie", ck)
+                    if (w === linux && user.isNotEmpty()) {
+                        val tok = Base64.encodeToString("$user:$pass".toByteArray(), Base64.NO_WRAP)
+                        r.addRequestHeader("Authorization", "Basic $tok")
+                    }
+                    r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(url, cd, mime))
+                    (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(r)
+                    toast("بدأ التنزيل — يظهر في مجلد التنزيلات")
+                } catch (e: Exception) {
+                    toast("تعذر التنزيل")
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ web views
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -874,7 +949,8 @@ class MainActivity : Activity() {
         applyNotebookMode(false)
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(notebook, true)
-        notebook.webChromeClient = WebChromeClient()
+        notebook.webChromeClient = makeChromeClient()
+        setupDownloads(notebook)
         notebook.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 applyViewport(notebook, "nb_desktop", "nb_w")
@@ -903,11 +979,8 @@ class MainActivity : Activity() {
         s.setSupportZoom(false)
         applyLinuxMode(false)
         linux.setBackgroundColor(Color.BLACK)
-        linux.webChromeClient = object : WebChromeClient() {
-            override fun onPermissionRequest(request: PermissionRequest?) {
-                request?.deny()
-            }
-        }
+        linux.webChromeClient = makeChromeClient()
+        setupDownloads(linux)
         linux.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 applyViewport(linux, "linux_desktop", "linux_w")
