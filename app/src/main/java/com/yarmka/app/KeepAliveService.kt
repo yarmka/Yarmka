@@ -18,8 +18,29 @@ class KeepAliveService : Service() {
 
     companion object {
         private const val CHANNEL = "yarmka_keepalive"
+        private const val ALERT_CHANNEL = "yarmka_alerts"
         private const val NOTIF_ID = 1
         private const val EXTRA_TEXT = "text"
+
+        /** One-off heads-up notification (link ready, session restarted...). */
+        fun alert(ctx: Context, text: String) {
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val open = PendingIntent.getActivity(
+                    ctx, 1,
+                    Intent(ctx, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, ALERT_CHANNEL) else Notification.Builder(ctx)
+                nm.notify(
+                    2,
+                    b.setContentTitle("Yarmka").setContentText(text).setSmallIcon(R.drawable.ic_launcher)
+                        .setContentIntent(open).setAutoCancel(true).build()
+                )
+            } catch (e: Exception) {
+            }
+        }
 
         fun start(ctx: Context, text: String) {
             val i = Intent(ctx, KeepAliveService::class.java).putExtra(EXTRA_TEXT, text)
@@ -43,6 +64,9 @@ class KeepAliveService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL, "Yarmka background", NotificationManager.IMPORTANCE_LOW)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(ALERT_CHANNEL, "Yarmka alerts", NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager

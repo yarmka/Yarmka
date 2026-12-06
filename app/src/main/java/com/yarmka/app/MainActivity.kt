@@ -4,18 +4,26 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
+import android.view.Gravity
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -28,11 +36,12 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
@@ -51,6 +60,16 @@ class MainActivity : Activity() {
         const val DEFAULT_NOTEBOOK = "https://www.kaggle.com/code/yarmka/personal-computer/edit"
         const val DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+        val C_BG = Color.parseColor("#0B1020")
+        val C_SURFACE = Color.parseColor("#131A2E")
+        val C_SURFACE2 = Color.parseColor("#1B2440")
+        val C_ACCENT = Color.parseColor("#38BDF8")
+        val C_OK = Color.parseColor("#22C55E")
+        val C_WARN = Color.parseColor("#F59E0B")
+        val C_ERR = Color.parseColor("#EF4444")
+        val C_TEXT = Color.parseColor("#E5E7EB")
+        val C_MUTED = Color.parseColor("#94A3B8")
 
         // Reads the notebook page (and same-origin iframes): tunnel URLs, login details, login-page detection.
         val SCAN_JS = """
@@ -106,13 +125,22 @@ class MainActivity : Activity() {
 """
     }
 
+    }
+
     private enum class Phase { BOOT, READY }
 
     private lateinit var prefs: SharedPreferences
-    private lateinit var bar: LinearLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var dot: View
     private lateinit var status: TextView
+    private lateinit var progress: ProgressBar
+    private lateinit var banner: TextView
     private lateinit var notebook: WebView
     private lateinit var linux: WebView
+    private lateinit var keysBar: HorizontalScrollView
+    private lateinit var fab: TextView
+    private lateinit var menu: FrameLayout
+    private lateinit var menuCard: LinearLayout
 
     private val h = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
@@ -135,7 +163,21 @@ class MainActivity : Activity() {
     private var lastProbeAt = 0L
     private var lastRestart = 0L
     private var linuxShown = false
+    private var sessionStartAt = 0L
+    private var pingMs = -1L
+    private var restarts = 0
+    private var keysShown = false
+    private var updateUrl = ""
+    private var lastUpdateCheck = 0L
     private val deadUntil = HashMap<String, Long>()
+
+    // modifier keys for the extra keys bar: Ctrl, Alt, Shift, Win
+    private val modCodes = intArrayOf(
+        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_ALT_LEFT,
+        KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_META_LEFT
+    )
+    private val modOn = BooleanArray(4)
+    private val modViews = arrayOfNulls<TextView>(4)
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -147,70 +189,155 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------------------------ lifecycle
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("yarmka", Context.MODE_PRIVATE)
-        window.statusBarColor = Color.BLACK
+        window.statusBarColor = C_SURFACE
         window.navigationBarColor = Color.BLACK
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WebView.setWebContentsDebuggingEnabled(true)
         buildUi()
+        applyOrientation()
+        applyAwake()
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        KeepAliveService.start(this, "Starting...")
+        KeepAliveService.start(this, "جاري التشغيل...")
         askBattery(false)
         loadNotebook()
         h.postDelayed(ticker, 3000)
+        h.postDelayed({ checkUpdate(false) }, 6000)
     }
 
-    // ------------------------------------------------------------------ UI
+    override fun onResume() {
+        super.onResume()
+        if (linuxShown) immersive(true)
+        notebook.resumeTimers()
+    }
+
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        notebook.resumeTimers()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        h.removeCallbacksAndMessages(null)
+        if (isFinishing) {
+            notebook.destroy()
+            linux.destroy()
+        }
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (menu.visibility == View.VISIBLE) {
+            toggleMenu(false)
+            return
+        }
+        if (linuxShown) {
+            toggleMenu(true)
+            return
+        }
+        if (notebook.canGoBack()) notebook.goBack() else moveTaskToBack(true)
+    }
+
+    // ------------------------------------------------------------------ UI helpers
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun btn(t: String, onClick: () -> Unit): Button {
-        val b = Button(this)
-        b.text = t
-        b.isAllCaps = false
-        b.textSize = 12f
-        b.setOnClickListener { onClick() }
-        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
-        lp.rightMargin = dp(6)
-        b.layoutParams = lp
-        return b
+    private fun rounded(color: Int, radiusDp: Int, strokeColor: Int = 0): GradientDrawable {
+        val g = GradientDrawable()
+        g.setColor(color)
+        g.cornerRadius = dp(radiusDp).toFloat()
+        if (strokeColor != 0) g.setStroke(dp(1), strokeColor)
+        return g
     }
 
+    private fun circle(color: Int): GradientDrawable {
+        val g = GradientDrawable()
+        g.shape = GradientDrawable.OVAL
+        g.setColor(color)
+        return g
+    }
+
+    private fun lp(w: Int, hh: Int) = LinearLayout.LayoutParams(w, hh)
+
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+
+    // ------------------------------------------------------------------ UI
+
+    @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
-        val rootLayout = LinearLayout(this)
-        rootLayout.orientation = LinearLayout.VERTICAL
-        rootLayout.setBackgroundColor(Color.BLACK)
+        val root = FrameLayout(this)
+        root.setBackgroundColor(C_BG)
 
-        bar = LinearLayout(this)
-        bar.orientation = LinearLayout.VERTICAL
-        bar.setBackgroundColor(Color.parseColor("#0F172A"))
-        bar.setPadding(dp(8), dp(6), dp(8), dp(6))
+        val column = LinearLayout(this)
+        column.orientation = LinearLayout.VERTICAL
 
+        // top bar
+        topBar = LinearLayout(this)
+        topBar.orientation = LinearLayout.HORIZONTAL
+        topBar.gravity = Gravity.CENTER_VERTICAL
+        topBar.setBackgroundColor(C_SURFACE)
+        topBar.setPadding(dp(14), dp(8), dp(6), dp(8))
+
+        dot = View(this)
+        dot.background = circle(C_ACCENT)
+        val dlp = lp(dp(10), dp(10))
+        dlp.rightMargin = dp(10)
+        topBar.addView(dot, dlp)
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        val title = TextView(this)
+        title.text = "Yarmka"
+        title.setTextColor(C_ACCENT)
+        title.textSize = 12f
+        title.typeface = android.graphics.Typeface.DEFAULT_BOLD
         status = TextView(this)
-        status.setTextColor(Color.WHITE)
+        status.setTextColor(C_TEXT)
         status.textSize = 13f
-        status.text = "Starting..."
-        bar.addView(status)
+        status.maxLines = 2
+        status.text = "جاري التشغيل..."
+        col.addView(title)
+        col.addView(status)
+        topBar.addView(col, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.weight = 1f })
 
-        val row = LinearLayout(this)
-        row.orientation = LinearLayout.HORIZONTAL
-        row.addView(btn("Linux") { showLinux(true) })
-        row.addView(btn("Notebook") { showLinux(false) })
-        row.addView(btn("Keyboard") { toggleKeyboard() })
-        row.addView(btn("Run now") { clickRun(true) })
-        row.addView(btn("Restart") { lastRestart = 0L; restart("manual") })
-        row.addView(btn("Link") { editLink() })
-        row.addView(btn("Battery") { askBattery(true) })
-        row.addView(btn("Exit") { exitApp() })
-        val sv = HorizontalScrollView(this)
-        sv.isHorizontalScrollBarEnabled = false
-        sv.addView(row)
-        bar.addView(sv)
+        val menuBtn = TextView(this)
+        menuBtn.text = "☰"
+        menuBtn.textSize = 24f
+        menuBtn.setTextColor(C_TEXT)
+        menuBtn.gravity = Gravity.CENTER
+        menuBtn.setOnClickListener { toggleMenu(true) }
+        topBar.addView(menuBtn, lp(dp(52), dp(44)))
 
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        progress.isIndeterminate = true
+
+        banner = TextView(this)
+        banner.setBackgroundColor(C_WARN)
+        banner.setTextColor(Color.BLACK)
+        banner.textSize = 13f
+        banner.gravity = Gravity.CENTER
+        banner.setPadding(dp(10), dp(8), dp(10), dp(8))
+        banner.visibility = View.GONE
+        banner.setOnClickListener {
+            if (updateUrl.isNotEmpty()) {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl)))
+                } catch (e: Exception) {
+                }
+            }
+        }
+
+        // web views
         val content = FrameLayout(this)
         notebook = WebView(this)
         linux = WebView(this)
@@ -218,26 +345,506 @@ class MainActivity : Activity() {
         content.addView(linux, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         linux.visibility = View.INVISIBLE
 
-        rootLayout.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        rootLayout.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(rootLayout)
+        keysBar = buildKeysBar()
+        keysBar.visibility = View.GONE
 
+        column.addView(topBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        column.addView(progress, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
+        column.addView(banner, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        column.addView(content, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0).also { it.weight = 1f })
+        column.addView(keysBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // floating menu button for full-screen Linux
+        fab = TextView(this)
+        fab.text = "⋮"
+        fab.textSize = 22f
+        fab.setTextColor(Color.WHITE)
+        fab.gravity = Gravity.CENTER
+        fab.background = rounded(Color.parseColor("#CC131A2E"), 22, C_ACCENT)
+        fab.alpha = 0.55f
+        fab.visibility = View.GONE
+        fab.setOnClickListener { toggleMenu(true) }
+        val flp = FrameLayout.LayoutParams(dp(44), dp(44))
+        flp.gravity = Gravity.TOP or Gravity.END
+        flp.topMargin = dp(28)
+        flp.rightMargin = dp(10)
+        root.addView(fab, flp)
+
+        // menu sheet
+        menu = FrameLayout(this)
+        menu.setBackgroundColor(Color.parseColor("#B3000000"))
+        menu.visibility = View.GONE
+        menu.setOnClickListener { toggleMenu(false) }
+        val sv = ScrollView(this)
+        menuCard = LinearLayout(this)
+        menuCard.orientation = LinearLayout.VERTICAL
+        menuCard.background = rounded(C_SURFACE, 18, C_SURFACE2)
+        menuCard.setPadding(dp(12), dp(14), dp(12), dp(10))
+        menuCard.isClickable = true
+        sv.addView(menuCard, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val mlp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        mlp.gravity = Gravity.CENTER
+        mlp.leftMargin = dp(14)
+        mlp.rightMargin = dp(14)
+        mlp.topMargin = dp(24)
+        mlp.bottomMargin = dp(24)
+        menu.addView(sv, mlp)
+        root.addView(menu, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        setContentView(root)
         setupNotebook()
         setupLinux()
     }
+
+    private fun keyChip(label: String, onClick: () -> Unit): TextView {
+        val t = TextView(this)
+        t.text = label
+        t.textSize = 13f
+        t.setTextColor(C_TEXT)
+        t.gravity = Gravity.CENTER
+        t.setPadding(dp(14), 0, dp(14), 0)
+        t.background = rounded(C_SURFACE2, 10)
+        t.setOnClickListener { onClick() }
+        val l = lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
+        l.rightMargin = dp(6)
+        t.layoutParams = l
+        return t
+    }
+
+    private fun buildKeysBar(): HorizontalScrollView {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.setPadding(dp(6), dp(5), dp(6), dp(5))
+        row.addView(keyChip("Esc") { keyTap(KeyEvent.KEYCODE_ESCAPE) })
+        row.addView(keyChip("Tab") { keyTap(KeyEvent.KEYCODE_TAB) })
+        val names = arrayOf("Ctrl", "Alt", "Shift", "Win")
+        for (i in 0 until 4) {
+            val v = keyChip(names[i]) {
+                modOn[i] = !modOn[i]
+                refreshMods()
+            }
+            modViews[i] = v
+            row.addView(v)
+        }
+        row.addView(keyChip("↑") { keyTap(KeyEvent.KEYCODE_DPAD_UP) })
+        row.addView(keyChip("↓") { keyTap(KeyEvent.KEYCODE_DPAD_DOWN) })
+        row.addView(keyChip("←") { keyTap(KeyEvent.KEYCODE_DPAD_LEFT) })
+        row.addView(keyChip("→") { keyTap(KeyEvent.KEYCODE_DPAD_RIGHT) })
+        row.addView(keyChip("Enter") { keyTap(KeyEvent.KEYCODE_ENTER) })
+        row.addView(keyChip("Del") { keyTap(KeyEvent.KEYCODE_FORWARD_DEL) })
+        row.addView(keyChip("Home") { keyTap(KeyEvent.KEYCODE_MOVE_HOME) })
+        row.addView(keyChip("End") { keyTap(KeyEvent.KEYCODE_MOVE_END) })
+        row.addView(keyChip("PgUp") { keyTap(KeyEvent.KEYCODE_PAGE_UP) })
+        row.addView(keyChip("PgDn") { keyTap(KeyEvent.KEYCODE_PAGE_DOWN) })
+        row.addView(keyChip("F5") { keyTap(KeyEvent.KEYCODE_F5) })
+        row.addView(keyChip("F11") { keyTap(KeyEvent.KEYCODE_F11) })
+        row.addView(keyChip("Ctrl+C") { sendKeys(KeyEvent.KEYCODE_C, listOf(KeyEvent.KEYCODE_CTRL_LEFT)) })
+        row.addView(keyChip("Ctrl+V") { sendKeys(KeyEvent.KEYCODE_V, listOf(KeyEvent.KEYCODE_CTRL_LEFT)) })
+        row.addView(keyChip("Ctrl+Z") { sendKeys(KeyEvent.KEYCODE_Z, listOf(KeyEvent.KEYCODE_CTRL_LEFT)) })
+        row.addView(keyChip("Alt+Tab") { sendKeys(KeyEvent.KEYCODE_TAB, listOf(KeyEvent.KEYCODE_ALT_LEFT)) })
+        val sv = HorizontalScrollView(this)
+        sv.isHorizontalScrollBarEnabled = false
+        sv.setBackgroundColor(C_SURFACE)
+        sv.addView(row)
+        return sv
+    }
+
+    private fun refreshMods() {
+        for (i in 0 until 4) {
+            modViews[i]?.background = rounded(if (modOn[i]) C_ACCENT else C_SURFACE2, 10)
+            modViews[i]?.setTextColor(if (modOn[i]) Color.BLACK else C_TEXT)
+        }
+    }
+
+    private fun metaOf(mods: List<Int>): Int {
+        var m = 0
+        for (k in mods) {
+            m = m or when (k) {
+                KeyEvent.KEYCODE_CTRL_LEFT -> KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+                KeyEvent.KEYCODE_ALT_LEFT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+                KeyEvent.KEYCODE_SHIFT_LEFT -> KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+                KeyEvent.KEYCODE_META_LEFT -> KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON
+                else -> 0
+            }
+        }
+        return m
+    }
+
+    private fun sendKeys(code: Int, mods: List<Int>) {
+        linux.requestFocus()
+        val meta = metaOf(mods)
+        val t = SystemClock.uptimeMillis()
+        for (m in mods) linux.dispatchKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, m, 0, meta))
+        linux.dispatchKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0, meta))
+        linux.dispatchKeyEvent(KeyEvent(t, t + 30, KeyEvent.ACTION_UP, code, 0, meta))
+        for (m in mods.reversed()) linux.dispatchKeyEvent(KeyEvent(t, t + 40, KeyEvent.ACTION_UP, m, 0, 0))
+    }
+
+    private fun keyTap(code: Int) {
+        val mods = ArrayList<Int>()
+        for (i in 0 until 4) if (modOn[i]) mods.add(modCodes[i])
+        sendKeys(code, mods)
+        for (i in 0 until 4) modOn[i] = false
+        refreshMods()
+    }
+
+    private fun pasteTyping() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        if (text.isEmpty()) {
+            toast("الحافظة فاضية")
+            return
+        }
+        val ev = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.take(2000).toCharArray())
+        if (ev == null) {
+            toast("النص فيه رموز غير مدعومة (اللصق يدعم الإنجليزي والأرقام فقط)")
+            return
+        }
+        showLinux(true)
+        linux.requestFocus()
+        var i = 0
+        val step = object : Runnable {
+            override fun run() {
+                var n = 0
+                while (i < ev.size && n < 12) {
+                    linux.dispatchKeyEvent(ev[i])
+                    i++
+                    n++
+                }
+                if (i < ev.size) h.postDelayed(this, 15)
+            }
+        }
+        h.post(step)
+    }
+
+    // ------------------------------------------------------------------ menu
+
+    private fun item(label: String, onClick: () -> Unit): TextView {
+        val t = TextView(this)
+        t.text = label
+        t.textSize = 14f
+        t.setTextColor(C_TEXT)
+        t.gravity = Gravity.CENTER
+        t.setPadding(dp(8), dp(10), dp(8), dp(10))
+        t.background = rounded(C_SURFACE2, 12)
+        t.setOnClickListener {
+            toggleMenu(false)
+            onClick()
+        }
+        val l = lp(0, dp(58))
+        l.weight = 1f
+        l.setMargins(dp(4), dp(4), dp(4), dp(4))
+        t.layoutParams = l
+        return t
+    }
+
+    private fun gridRow(a: TextView, b: TextView?) {
+        val r = LinearLayout(this)
+        r.orientation = LinearLayout.HORIZONTAL
+        r.addView(a)
+        if (b != null) {
+            r.addView(b)
+        } else {
+            val sp = View(this)
+            val l = lp(0, dp(58))
+            l.weight = 1f
+            sp.layoutParams = l
+            r.addView(sp)
+        }
+        menuCard.addView(r, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+    private fun fmtTime(ms: Long): String {
+        val s = ms / 1000
+        return String.format("%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (e: Exception) {
+        "?"
+    }
+
+    private fun buildMenu() {
+        menuCard.removeAllViews()
+        val head = TextView(this)
+        head.setTextColor(C_MUTED)
+        head.textSize = 12f
+        head.setPadding(dp(6), 0, dp(6), dp(8))
+        val sess = if (phase == Phase.READY) fmtTime(System.currentTimeMillis() - sessionStartAt) else "—"
+        val ping = if (pingMs >= 0) "$pingMs ms" else "—"
+        head.text = "Yarmka ${versionName()}  •  مدة الجلسة: $sess  •  الاستجابة: $ping  •  إعادات التشغيل: $restarts"
+        menuCard.addView(head)
+
+        val ld = prefs.getBoolean("linux_desktop", true)
+        val nd = prefs.getBoolean("nb_desktop", true)
+        val awake = prefs.getBoolean("awake", true)
+        val orient = when (prefs.getInt("orient", 0)) {
+            1 -> "أفقي"
+            2 -> "عمودي"
+            else -> "تلقائي"
+        }
+
+        gridRow(item("🖥  لينكس") { showLinux(true) }, item("📓  النوت بوك") { showLinux(false) })
+        gridRow(
+            item("⌨  الكيبورد") { toggleKeyboard() },
+            item(if (keysShown) "🎹  إخفاء الأزرار" else "🎹  أزرار إضافية") { toggleKeysBar() }
+        )
+        gridRow(item("📋  لصق من الحافظة") { pasteTyping() }, item("🔄  إعادة تحميل لينكس") { reloadLinux() })
+        gridRow(item("▶  تشغيل الآن") { clickRun(true) }, item("🔁  إعادة تشغيل الجلسة") { lastRestart = 0L; restart("يدوي") })
+        gridRow(
+            item("🖥  وضع سطح المكتب\nلينكس: " + if (ld) "مفعّل" else "متوقف") { toggleDesktop("linux_desktop") },
+            item("📓  وضع سطح المكتب\nالنوت بوك: " + if (nd) "مفعّل" else "متوقف") { toggleDesktop("nb_desktop") }
+        )
+        gridRow(item("↻  اتجاه الشاشة: $orient") { cycleOrientation() }, item(if (awake) "💡  الشاشة تبقى مضاءة" else "🌙  الشاشة تنطفئ") { toggleAwake() })
+        gridRow(item("🔗  نسخ رابط لينكس") { copyText(readyUrl, "الرابط") }, item("🔑  نسخ كلمة المرور") { copyText(pass, "كلمة المرور") })
+        gridRow(item("✏  رابط النوت بوك") { editLink() }, item("🔋  إعدادات البطارية") { askBattery(true) })
+        gridRow(
+            item(if (updateUrl.isNotEmpty()) "⬆  تحديث متوفر!" else "⬆  تحقق من التحديث") {
+                if (updateUrl.isNotEmpty()) openUpdate() else checkUpdate(true)
+            },
+            item("✖  خروج") { exitApp() }
+        )
+    }
+
+    private fun toggleMenu(show: Boolean) {
+        if (show) {
+            buildMenu()
+            menu.visibility = View.VISIBLE
+        } else {
+            menu.visibility = View.GONE
+        }
+        updateChrome()
+    }
+
+    private fun updateChrome() {
+        fab.visibility = if (linuxShown && menu.visibility != View.VISIBLE) View.VISIBLE else View.GONE
+    }
+
+    // ------------------------------------------------------------------ settings actions
+
+    private fun copyText(t: String, what: String) {
+        if (t.isEmpty()) {
+            toast("$what غير جاهز بعد")
+            return
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("yarmka", t))
+        toast("تم نسخ $what")
+    }
+
+    private fun toggleDesktop(key: String) {
+        val v = !prefs.getBoolean(key, true)
+        prefs.edit().putBoolean(key, v).apply()
+        if (key == "linux_desktop") applyLinuxMode(true) else applyNotebookMode(true)
+        toast(if (v) "تم تفعيل وضع سطح المكتب" else "تم إيقاف وضع سطح المكتب")
+    }
+
+    private fun applyLinuxMode(reload: Boolean) {
+        val d = prefs.getBoolean("linux_desktop", true)
+        val s = linux.settings
+        s.userAgentString = if (d) DESKTOP_UA else WebSettings.getDefaultUserAgent(this)
+        s.useWideViewPort = d
+        s.loadWithOverviewMode = d
+        if (reload && readyUrl.isNotEmpty()) linux.reload()
+    }
+
+    private fun applyNotebookMode(reload: Boolean) {
+        val d = prefs.getBoolean("nb_desktop", true)
+        val s = notebook.settings
+        s.userAgentString = if (d) DESKTOP_UA else WebSettings.getDefaultUserAgent(this)
+        s.useWideViewPort = d
+        s.loadWithOverviewMode = d
+        if (reload) {
+            loaded = false
+            notebook.reload()
+        }
+    }
+
+    private fun cycleOrientation() {
+        val n = (prefs.getInt("orient", 0) + 1) % 3
+        prefs.edit().putInt("orient", n).apply()
+        applyOrientation()
+    }
+
+    private fun applyOrientation() {
+        requestedOrientation = when (prefs.getInt("orient", 0)) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    private fun toggleAwake() {
+        prefs.edit().putBoolean("awake", !prefs.getBoolean("awake", true)).apply()
+        applyAwake()
+    }
+
+    private fun applyAwake() {
+        if (prefs.getBoolean("awake", true)) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun toggleKeysBar() {
+        keysShown = !keysShown
+        keysBar.visibility = if (keysShown) View.VISIBLE else View.GONE
+    }
+
+    private fun reloadLinux() {
+        if (readyUrl.isEmpty()) {
+            toast("لينكس غير جاهز بعد")
+            return
+        }
+        authTries = 0
+        linux.loadUrl(readyUrl)
+        showLinux(true)
+    }
+
+    private fun editLink() {
+        val e = EditText(this)
+        e.setText(notebookUrl())
+        AlertDialog.Builder(this)
+            .setTitle("رابط نوت بوك Kaggle")
+            .setView(e)
+            .setPositiveButton("حفظ") { _, _ ->
+                val v = e.text.toString().trim()
+                if (v.startsWith("https://")) {
+                    prefs.edit().putString("nb", v).apply()
+                    lastRestart = 0L
+                    restart("تغيير الرابط")
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun immersive(on: Boolean) {
+        window.decorView.systemUiVisibility = if (on) {
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+        } else {
+            View.SYSTEM_UI_FLAG_VISIBLE
+        }
+    }
+
+    private fun showLinux(on: Boolean) {
+        if (on && readyUrl.isEmpty()) {
+            toast("لينكس غير جاهز بعد")
+            return
+        }
+        linuxShown = on
+        linux.visibility = if (on) View.VISIBLE else View.INVISIBLE
+        topBar.visibility = if (on) View.GONE else View.VISIBLE
+        progress.visibility = if (on || phase == Phase.READY) View.GONE else View.VISIBLE
+        banner.visibility = if (!on && updateUrl.isNotEmpty()) View.VISIBLE else View.GONE
+        immersive(on)
+        if (on) linux.requestFocus()
+        updateChrome()
+    }
+
+    private fun toggleKeyboard() {
+        if (linuxShown) linux.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        @Suppress("DEPRECATION")
+        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+    }
+
+    private fun exitApp() {
+        stopService(Intent(this, KeepAliveService::class.java))
+        finishAndRemoveTask()
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
+    private fun askBattery(force: Boolean) {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            if (force) toast("البطارية بدون قيود بالفعل")
+            return
+        }
+        if (!force && prefs.getBoolean("askedBattery", false)) return
+        prefs.edit().putBoolean("askedBattery", true).apply()
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        } catch (e: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (e2: Exception) {
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ updates
+
+    @Suppress("DEPRECATION")
+    private fun currentCode(): Int = try {
+        packageManager.getPackageInfo(packageName, 0).versionCode
+    } catch (e: Exception) {
+        0
+    }
+
+    private fun checkUpdate(manual: Boolean) {
+        lastUpdateCheck = System.currentTimeMillis()
+        io.execute {
+            try {
+                val c = URL("https://api.github.com/repos/yarmka/Yarmka/releases/latest").openConnection() as HttpURLConnection
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                c.setRequestProperty("Accept", "application/vnd.github+json")
+                val body = c.inputStream.bufferedReader().readText()
+                c.disconnect()
+                val j = JSONObject(body)
+                val n = j.getString("tag_name").removePrefix("build-").toIntOrNull() ?: 0
+                var apk = ""
+                val assets = j.getJSONArray("assets")
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    if (a.getString("name").endsWith(".apk")) apk = a.getString("browser_download_url")
+                }
+                h.post { onUpdateInfo(n, apk, manual) }
+            } catch (e: Exception) {
+                if (manual) h.post { toast("تعذر التحقق من التحديث") }
+            }
+        }
+    }
+
+    private fun onUpdateInfo(n: Int, apk: String, manual: Boolean) {
+        if (n > currentCode() && apk.isNotEmpty()) {
+            updateUrl = apk
+            banner.text = "⬆ تحديث جديد (نسخة $n) — اضغط هنا للتنزيل"
+            if (!linuxShown) banner.visibility = View.VISIBLE
+            if (manual) toast("يوجد تحديث جديد")
+        } else {
+            updateUrl = ""
+            banner.visibility = View.GONE
+            if (manual) toast("أنت على آخر نسخة")
+        }
+    }
+
+    private fun openUpdate() {
+        if (updateUrl.isEmpty()) return
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl)))
+        } catch (e: Exception) {
+        }
+    }
+
+    // ------------------------------------------------------------------ web views
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupNotebook() {
         val s = notebook.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
-        s.useWideViewPort = true
-        s.loadWithOverviewMode = true
         s.setSupportZoom(true)
         s.builtInZoomControls = true
         s.displayZoomControls = false
-        s.userAgentString = DESKTOP_UA
         s.mediaPlaybackRequiresUserGesture = false
+        applyNotebookMode(false)
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(notebook, true)
         notebook.webChromeClient = WebChromeClient()
@@ -261,6 +868,8 @@ class MainActivity : Activity() {
         s.domStorageEnabled = true
         s.mediaPlaybackRequiresUserGesture = false
         s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        s.setSupportZoom(false)
+        applyLinuxMode(false)
         linux.setBackgroundColor(Color.BLACK)
         linux.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest?) {
@@ -282,10 +891,10 @@ class MainActivity : Activity() {
 
     private fun promptAuth(handler: HttpAuthHandler) {
         val u = EditText(this)
-        u.hint = "Username"
+        u.hint = "اسم المستخدم"
         u.setText(user)
         val p = EditText(this)
-        p.hint = "Password"
+        p.hint = "كلمة المرور"
         p.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
@@ -293,103 +902,30 @@ class MainActivity : Activity() {
         box.addView(u)
         box.addView(p)
         AlertDialog.Builder(this)
-            .setTitle("Linux login")
+            .setTitle("دخول لينكس")
             .setView(box)
-            .setPositiveButton("OK") { _, _ ->
+            .setPositiveButton("دخول") { _, _ ->
                 user = u.text.toString()
                 pass = p.text.toString()
                 handler.proceed(user, pass)
             }
-            .setNegativeButton("Cancel") { _, _ -> handler.cancel() }
+            .setNegativeButton("إلغاء") { _, _ -> handler.cancel() }
             .setOnCancelListener { handler.cancel() }
             .show()
     }
 
-    private fun editLink() {
-        val e = EditText(this)
-        e.setText(notebookUrl())
-        AlertDialog.Builder(this)
-            .setTitle("Kaggle notebook link")
-            .setView(e)
-            .setPositiveButton("Save") { _, _ ->
-                val v = e.text.toString().trim()
-                if (v.startsWith("https://")) {
-                    prefs.edit().putString("nb", v).apply()
-                    restart("link changed")
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
-
-    private fun setStatus(t: String) {
-        status.text = t
-    }
-
-    @Suppress("DEPRECATION")
-    private fun immersive(on: Boolean) {
-        window.decorView.systemUiVisibility = if (on) {
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-        } else {
-            View.SYSTEM_UI_FLAG_VISIBLE
-        }
-    }
-
-    private fun showLinux(on: Boolean) {
-        if (on && readyUrl.isEmpty()) {
-            toast("Linux is not ready yet")
-            return
-        }
-        linuxShown = on
-        linux.visibility = if (on) View.VISIBLE else View.INVISIBLE
-        bar.visibility = if (on) View.GONE else View.VISIBLE
-        immersive(on)
-        if (on) linux.requestFocus()
-    }
-
-    private fun toggleKeyboard() {
-        if (linuxShown) linux.requestFocus()
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        @Suppress("DEPRECATION")
-        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
-    }
-
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
-        if (linuxShown) {
-            bar.visibility = if (bar.visibility == View.GONE) View.VISIBLE else View.GONE
-            return
-        }
-        if (notebook.canGoBack()) notebook.goBack() else moveTaskToBack(true)
-    }
-
-    private fun exitApp() {
-        stopService(Intent(this, KeepAliveService::class.java))
-        finishAndRemoveTask()
-        android.os.Process.killProcess(android.os.Process.myPid())
-    }
-
-    private fun askBattery(force: Boolean) {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (pm.isIgnoringBatteryOptimizations(packageName)) {
-            if (force) toast("Battery is already unrestricted")
-            return
-        }
-        if (!force && prefs.getBoolean("askedBattery", false)) return
-        prefs.edit().putBoolean("askedBattery", true).apply()
-        try {
-            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-        } catch (e: Exception) {
-            try {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            } catch (e2: Exception) {
-            }
-        }
-    }
-
     // ------------------------------------------------------------------ logic
+
+    private fun setStatus(t: String, lvl: Int = 0) {
+        status.text = t
+        val c = when (lvl) {
+            1 -> C_OK
+            2 -> C_ERR
+            3 -> C_WARN
+            else -> C_ACCENT
+        }
+        dot.background = circle(c)
+    }
 
     private fun notebookUrl(): String = prefs.getString("nb", DEFAULT_NOTEBOOK) ?: DEFAULT_NOTEBOOK
 
@@ -401,9 +937,14 @@ class MainActivity : Activity() {
     private fun tick() {
         notebook.resumeTimers()
         val now = System.currentTimeMillis()
-        if (phase == Phase.READY) monitorReady(now)
+        if (now - lastUpdateCheck > 6 * 3600000L) checkUpdate(false)
+        if (phase == Phase.READY) {
+            monitorReady(now)
+            val ping = if (pingMs >= 0) " • ${pingMs}ms" else ""
+            setStatus("لينكس يعمل • " + fmtTime(now - sessionStartAt) + ping, 1)
+        }
         if (!loaded) {
-            if (phase != Phase.READY) setStatus("Loading Kaggle...")
+            if (phase != Phase.READY) setStatus("جاري تحميل Kaggle...")
             return
         }
         notebook.evaluateJavascript(SCAN_JS) { raw -> onScan(raw) }
@@ -415,7 +956,7 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis()
 
         if (j.optBoolean("login")) {
-            if (phase != Phase.READY) setStatus("Sign in to Kaggle in the page below (email sign-in works best)")
+            if (phase != Phase.READY) setStatus("سجّل دخولك في Kaggle (الدخول بالإيميل أفضل)", 3)
             return
         }
         val u = j.optString("user")
@@ -445,14 +986,14 @@ class MainActivity : Activity() {
             }
             if (candAlive == null) {
                 probeCandidate(cand)
-                setStatus("Checking the Linux link...")
+                setStatus("فحص رابط لينكس...")
                 return
             }
             if (candAlive == true) {
                 if (pass.isNotEmpty() || now - urlSeenAt > 60000L) {
                     startLinux(cand)
                 } else {
-                    setStatus("Waiting for the login details...")
+                    setStatus("بانتظار بيانات الدخول...")
                 }
                 return
             }
@@ -464,12 +1005,13 @@ class MainActivity : Activity() {
         if (probing) return
         probing = true
         io.execute {
-            val ok = probe(c)
+            val ms = probe(c)
             h.post {
                 probing = false
                 if (c == candidate) {
-                    if (ok) {
+                    if (ms >= 0) {
                         candAlive = true
+                        pingMs = ms
                     } else {
                         deadUntil[c] = System.currentTimeMillis() + 30000L
                         candidate = ""
@@ -480,8 +1022,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun probe(u: String): Boolean {
+    /** Returns response time in ms, or -1 if the tunnel is not alive. */
+    private fun probe(u: String): Long {
         return try {
+            val t0 = SystemClock.elapsedRealtime()
             val c = URL(u).openConnection() as HttpURLConnection
             c.connectTimeout = 8000
             c.readTimeout = 8000
@@ -489,16 +1033,16 @@ class MainActivity : Activity() {
             c.requestMethod = "GET"
             val code = c.responseCode
             c.disconnect()
-            code < 500 && code != 404
+            if (code < 500 && code != 404) SystemClock.elapsedRealtime() - t0 else -1L
         } catch (e: Exception) {
-            false
+            -1L
         }
     }
 
     private fun maybeRun(now: Long) {
         if (runClickedAt != 0L) {
             val mins = (now - runClickedAt) / 60000L
-            setStatus("Notebook is running... waiting for the Linux link ($mins min)")
+            setStatus("النوت بوك يشتغل... بانتظار رابط لينكس ($mins دقيقة)")
             if (now - runClickedAt < 90000L) {
                 notebook.evaluateJavascript("var ALLOW=false;$CLICK_JS", null)
             }
@@ -510,7 +1054,7 @@ class MainActivity : Activity() {
             return
         }
         if (now - loadedAt < 8000L) {
-            setStatus("Opening the notebook...")
+            setStatus("جاري فتح النوت بوك...")
             return
         }
         clickRun(false)
@@ -524,15 +1068,15 @@ class MainActivity : Activity() {
             when (res) {
                 "clicked-all" -> {
                     runClickedAt = System.currentTimeMillis()
-                    setStatus("Running all cells...")
-                    KeepAliveService.start(this, "Notebook is starting...")
+                    setStatus("تشغيل كل الخلايا...")
+                    KeepAliveService.start(this, "النوت بوك يبدأ...")
                 }
                 "opened-menu" -> {
                     menuTries++
-                    setStatus("Opening the Run menu...")
+                    setStatus("فتح قائمة Run...")
                 }
-                "confirmed" -> setStatus("Confirming...")
-                else -> setStatus("Looking for Run All ($clickTries) - tap Run All yourself if it takes long")
+                "confirmed" -> setStatus("تأكيد...")
+                else -> setStatus("أبحث عن Run All ($clickTries) — اضغط (تشغيل الآن) إذا تأخر", 3)
             }
         }
     }
@@ -543,9 +1087,11 @@ class MainActivity : Activity() {
         failCount = 0
         authTries = 0
         lastProbeAt = System.currentTimeMillis()
+        sessionStartAt = lastProbeAt
         linux.loadUrl(u)
-        setStatus("Linux is running")
-        KeepAliveService.start(this, "Linux desktop is running")
+        setStatus("لينكس يعمل", 1)
+        KeepAliveService.start(this, "سطح مكتب لينكس يعمل")
+        KeepAliveService.alert(this, "لينكس جاهز ✅")
         showLinux(true)
     }
 
@@ -555,15 +1101,16 @@ class MainActivity : Activity() {
         probing = true
         val u = readyUrl
         io.execute {
-            val ok = probe(u)
+            val ms = probe(u)
             h.post {
                 probing = false
                 if (u == readyUrl) {
-                    if (ok) {
+                    if (ms >= 0) {
                         failCount = 0
+                        pingMs = ms
                     } else {
                         failCount++
-                        if (failCount >= 3) restart("tunnel stopped responding")
+                        if (failCount >= 3) restart("انقطع الاتصال")
                     }
                 }
             }
@@ -574,6 +1121,7 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis()
         if (now - lastRestart < 180000L) return
         lastRestart = now
+        restarts++
         if (readyUrl.isNotEmpty()) deadUntil[readyUrl] = now + 30000L
         phase = Phase.BOOT
         readyUrl = ""
@@ -583,37 +1131,12 @@ class MainActivity : Activity() {
         clickTries = 0
         menuTries = 0
         failCount = 0
+        pingMs = -1L
         linux.loadUrl("about:blank")
         showLinux(false)
-        setStatus("Restarting ($reason)...")
-        KeepAliveService.start(this, "Restarting the session...")
+        setStatus("إعادة تشغيل ($reason)...", 3)
+        KeepAliveService.start(this, "إعادة تشغيل الجلسة...")
+        KeepAliveService.alert(this, "$reason — جاري إعادة التشغيل")
         loadNotebook()
-    }
-
-    // ------------------------------------------------------------------ lifecycle
-
-    override fun onResume() {
-        super.onResume()
-        if (linuxShown) immersive(true)
-        notebook.resumeTimers()
-    }
-
-    override fun onPause() {
-        CookieManager.getInstance().flush()
-        super.onPause()
-    }
-
-    override fun onStop() {
-        notebook.resumeTimers()
-        super.onStop()
-    }
-
-    override fun onDestroy() {
-        h.removeCallbacksAndMessages(null)
-        if (isFinishing) {
-            notebook.destroy()
-            linux.destroy()
-        }
-        super.onDestroy()
     }
 }

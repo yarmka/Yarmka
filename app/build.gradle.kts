@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val vCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
+val ksFile: String? = System.getenv("KEYSTORE_FILE")
+
 android {
     namespace = "com.yarmka.app"
     compileSdk = 34
@@ -11,8 +14,19 @@ android {
         applicationId = "com.yarmka.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = vCode
+        versionName = "1.$vCode"
+    }
+
+    signingConfigs {
+        create("release") {
+            if (ksFile != null) {
+                storeFile = file(ksFile)
+                storePassword = System.getenv("KS_PASS")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASS")
+            }
+        }
     }
 
     compileOptions {
@@ -25,6 +39,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }
